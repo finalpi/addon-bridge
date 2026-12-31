@@ -40,7 +40,14 @@ func run(args []string) error {
 		fmt.Print(help)
 		return nil
 	}
-	if err = os.MkdirAll(root, 0700); err != nil {
+	return runCommand(root, credentials{Token: osToken(), Password: password()}, args)
+}
+
+func runCommand(root string, creds credentials, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("missing command")
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
 		return err
 	}
 	lock := flock.New(filepath.Join(root, "process.lock"))
@@ -56,7 +63,18 @@ func run(args []string) error {
 		if _, err = os.Stat(filepath.Join(root, "config.json")); err == nil {
 			return fmt.Errorf("already initialized at %s", root)
 		}
-		a := &App{Root: root, Config: Config{Device: randomID()}, State: State{Schema: 1, Records: map[string]Record{}, Installed: map[string]Installed{}, Baselines: map[string]map[string]json.RawMessage{}, Releases: map[string]ReleaseStatus{}}}
+		a := &App{
+			Root:   root,
+			Config: Config{Device: randomID()},
+			State: State{
+				Schema:         1,
+				Records:        map[string]Record{},
+				Installed:      map[string]Installed{},
+				Baselines:      map[string]map[string]json.RawMessage{},
+				Releases:       map[string]ReleaseStatus{},
+				GistFileHashes: map[string]string{},
+			},
+		}
 		a.put("interval", 60, false)
 		if err = a.saveConfig(); err != nil {
 			return err
@@ -71,47 +89,129 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("open configuration (run init first): %w", err)
 	}
+	a.Token = creds.Token
+	a.Password = creds.Password
 	switch args[0] {
 	case "bootstrap-sync":
 		return a.bootstrapSync()
 	case "install-existing":
 		return a.cycle()
+	case "install-browser":
+		if len(args) < 2 || len(args) > 3 {
+			return fmt.Errorf("usage: install-browser BROWSER [OWNER/REPO]")
+		}
+		for _, browser := range a.Config.Browsers {
+			if browser.Name != args[1] || browser.Mode == "managed" {
+				continue
+			}
+			if !validProfile(browser.Name, browser.Profile) {
+				return fmt.Errorf("the selected browser profile does not exist")
+			}
+			repos := []string{}
+			for repo := range a.extensions() {
+				entry := a.State.Existing[existingKey(browser, repo)]
+				if len(args) == 3 {
+					if repo == args[2] {
+						repos = append(repos, repo)
+					}
+				} else if entry.Revision != "" && entry.ActiveRevision == "" {
+					repos = append(repos, repo)
+				}
+			}
+			if len(repos) == 0 {
+				return fmt.Errorf("no prepared extensions are waiting for installation")
+			}
+			sort.Strings(repos)
+			installerLock := flock.New(filepath.Join(root, "browser-install.lock"))
+			available, err := installerLock.TryLock()
+			if err != nil {
+				return err
+			}
+			if !available {
+				return fmt.Errorf("another browser installation is in progress")
+			}
+			defer installerLock.Unlock()
+			// Release the state lock so each extension can report its loaded revision.
+			if err := lock.Unlock(); err != nil {
+				return err
+			}
+			for _, repo := range repos {
+				if err := a.loadPreparedExtension(browser, repo); err != nil {
+					return fmt.Errorf("%s: %w", repo, err)
+				}
+			}
+			return nil
+		}
+		return fmt.Errorf("browser not configured for an existing profile")
 	case "add":
 		if len(args) < 2 || len(args) > 3 {
 			return fmt.Errorf("usage: add OWNER/REPO [ASSET_GLOB]")
 		}
-		repo := strings.TrimSuffix(strings.TrimPrefix(args[1], "https://github.com/"), "/")
+		repo := normalizeRepo(args[1])
 		if !repoPattern.MatchString(repo) {
 			return fmt.Errorf("invalid GitHub repository")
 		}
-		asset := "*chrome*.zip"
+		asset := ""
 		if len(args) == 3 {
-			asset = args[2]
+			asset = strings.TrimSpace(args[2])
 		}
 		e := Extension{Repo: repo, Asset: asset}
 		if old, ok := a.extensions()[repo]; ok {
 			e.Settings = old.Settings
 		}
 		a.put("ext/"+repo, e, false)
+		// Clear any previous error state for this repo.
+		if rel, ok := a.State.Releases[repo]; ok {
+			rel.Error = ""
+			rel.Candidates = nil
+			a.State.Releases[repo] = rel
+		}
+		// Reactivate any previously detached existing entries if the user re-adds the repo.
+		for key, entry := range a.State.Existing {
+			if entry.Repo == repo && entry.Status == "detached" {
+				entry.Status = "awaiting_browser_load"
+				a.State.Existing[key] = entry
+			}
+		}
 		if err = a.save(); err != nil {
 			return err
 		}
 		fmt.Println("Added", repo)
 		return nil
 	case "remove":
-		if len(args) != 2 {
-			return fmt.Errorf("usage: remove OWNER/REPO")
+		if len(args) < 2 || len(args) > 3 {
+			return fmt.Errorf("usage: remove OWNER/REPO [--keep-installed]")
 		}
-		if _, ok := a.extensions()[args[1]]; !ok {
+		keepInstalled := false
+		if len(args) == 3 {
+			if args[2] != "--keep-installed" {
+				return fmt.Errorf("usage: remove OWNER/REPO [--keep-installed]")
+			}
+			keepInstalled = true
+		}
+		repo := args[1]
+		if _, ok := a.extensions()[repo]; !ok {
 			return fmt.Errorf("extension not configured")
 		}
-		a.put("ext/"+args[1], nil, true)
+		a.put("ext/"+repo, nil, true)
+		delete(a.State.Releases, repo)
+		for key, entry := range a.State.Existing {
+			if entry.Repo == repo {
+				if keepInstalled {
+					entry.Status = "detached"
+				} else {
+					entry.Status = "removed"
+				}
+				a.State.Existing[key] = entry
+			}
+		}
 		return a.save()
 	case "edit":
 		if len(args) < 3 || len(args) > 4 {
 			return fmt.Errorf("usage: edit OWNER/REPO NEW_OWNER/REPO [ASSET_GLOB]")
 		}
-		oldRepo, newRepo := args[1], args[2]
+		oldRepo := args[1]
+		newRepo := normalizeRepo(args[2])
 		old, ok := a.extensions()[oldRepo]
 		if !ok {
 			return fmt.Errorf("extension not configured")
@@ -121,14 +221,31 @@ func run(args []string) error {
 		}
 		asset := old.Asset
 		if len(args) == 4 {
-			asset = args[3]
-		}
-		if asset == "" || asset == "*.zip" {
-			asset = "*chrome*.zip"
+			asset = strings.TrimSpace(args[3])
 		}
 		updated := Extension{Repo: newRepo, Asset: asset, Settings: old.Settings}
-		a.put("ext/"+oldRepo, nil, true)
-		a.put("ext/"+newRepo, updated, false)
+		if oldRepo == newRepo {
+			a.put("ext/"+newRepo, updated, false)
+			if rel, ok := a.State.Releases[newRepo]; ok {
+				rel.Error = ""
+				rel.Candidates = nil
+				a.State.Releases[newRepo] = rel
+			}
+		} else {
+			a.put("ext/"+oldRepo, nil, true)
+			a.put("ext/"+newRepo, updated, false)
+			delete(a.State.Releases, oldRepo)
+			for key := range a.State.Records {
+				if strings.HasPrefix(key, "setting/"+oldRepo+"/") {
+					a.put(key, nil, true)
+				}
+			}
+			for key := range a.State.Baselines {
+				if strings.Contains(key, "/"+oldRepo+"/") {
+					delete(a.State.Baselines, key)
+				}
+			}
+		}
 		return a.save()
 	case "settings":
 		if len(args) != 3 || (args[2] != "on" && args[2] != "off") {
@@ -210,19 +327,19 @@ func run(args []string) error {
 		if len(args) != 2 {
 			return fmt.Errorf("usage: gist create|GIST_ID")
 		}
-		if osToken() == "" || len(password()) < 12 {
+		if a.token() == "" || len(a.secret()) < 12 {
 			return fmt.Errorf("set ADDONBRIDGE_GITHUB_TOKEN and ADDONBRIDGE_PASSWORD (12+ characters)")
 		}
 		if args[1] == "create" {
 			if a.Config.Gist != "" {
 				return fmt.Errorf("a Gist is already configured")
 			}
-			content, err := seal(Snapshot{1, a.State.Records}, password())
+			content, err := seal(Snapshot{1, a.State.Records}, a.secret())
 			if err != nil {
 				return err
 			}
 			body := map[string]any{"description": "AddonBridge encrypted configuration", "public": false, "files": map[string]any{syncFilePrefix + a.Config.Device + ".json": map[string]string{"content": content}}}
-			data, err := request("POST", githubAPI+"/gists", body, true)
+			data, err := a.request("POST", githubAPI+"/gists", body, true)
 			if err != nil {
 				return err
 			}
@@ -238,6 +355,7 @@ func run(args []string) error {
 				return fmt.Errorf("invalid Gist ID")
 			}
 			a.Config.Gist = args[1]
+			a.State.GistFileHashes = map[string]string{}
 			if err = a.pull(); err != nil {
 				return err
 			}
@@ -305,12 +423,35 @@ func run(args []string) error {
 		}
 		return fmt.Errorf("browser not configured")
 	case "sync", "update":
-		return a.cycle()
+		if len(args) > 2 {
+			return fmt.Errorf("usage: sync [OWNER/REPO]")
+		}
+		onlyRepo := ""
+		if len(args) == 2 {
+			onlyRepo = args[1]
+		}
+		return a.cycleRepos(onlyRepo, true)
+	case "sync-gist":
+		return a.cycleRepos("", false)
 	case "check":
+		if len(args) > 2 {
+			return fmt.Errorf("usage: check [OWNER/REPO]")
+		}
+		exts := a.extensions()
 		var checkErrors []error
-		for _, e := range a.extensions() {
+		if len(args) == 2 {
+			e, ok := exts[args[1]]
+			if !ok {
+				return fmt.Errorf("extension not configured")
+			}
 			if err := a.checkLatest(e); err != nil {
 				checkErrors = append(checkErrors, err)
+			}
+		} else {
+			for _, e := range exts {
+				if err := a.checkLatest(e); err != nil {
+					checkErrors = append(checkErrors, err)
+				}
 			}
 		}
 		if err := a.save(); err != nil {
@@ -367,7 +508,21 @@ func run(args []string) error {
 	}
 }
 
+func normalizeRepo(raw string) string {
+	repo := strings.TrimSpace(raw)
+	repo = strings.TrimPrefix(repo, "https://github.com/")
+	repo = strings.TrimPrefix(repo, "http://github.com/")
+	repo = strings.TrimPrefix(repo, "github.com/")
+	repo = strings.TrimSuffix(repo, ".git")
+	repo = strings.Trim(repo, "/")
+	return repo
+}
+
 func (a *App) cycle() error {
+	return a.cycleRepos("", true)
+}
+
+func (a *App) cycleRepos(onlyRepo string, syncPackages bool) error {
 	clients := map[string]*CDP{}
 	present := map[string]map[string]bool{}
 	for _, b := range a.Config.Browsers {
@@ -415,6 +570,9 @@ func (a *App) cycle() error {
 	}
 	var failures []error
 	for key, entry := range a.State.Existing {
+		if entry.Status == "detached" {
+			continue
+		}
 		if record, ok := a.State.Records["ext/"+entry.Repo]; ok && record.Deleted {
 			entry.Status = "removed"
 			a.State.Existing[key] = entry
@@ -431,39 +589,44 @@ func (a *App) cycle() error {
 			a.State.Existing[key] = entry
 		}
 	}
-	for repo, e := range a.extensions() {
-		dir, revision, err := preparePackage(a, e)
-		if err != nil {
-			failures = append(failures, err)
-			continue
-		}
-		for _, b := range a.Config.Browsers {
-			if b.Mode != "managed" {
-				if err := a.prepareExisting(b, e, dir, revision); err != nil {
-					failures = append(failures, err)
-				}
+	if syncPackages {
+		for repo, e := range a.extensions() {
+			if onlyRepo != "" && repo != onlyRepo {
 				continue
 			}
-			c := clients[b.Name]
-			if c == nil {
+			dir, revision, err := preparePackage(a, e)
+			if err != nil {
+				failures = append(failures, err)
 				continue
 			}
-			key := b.Name + "/" + repo
-			old := a.State.Installed[key]
-			// Loading the same directory also restores extensions removed outside the manager.
-			if old.Revision != revision || old.ID == "" || !present[b.Name][old.ID] {
-				var loaded struct {
-					ID string `json:"id"`
-				}
-				if err = c.call("Extensions.loadUnpacked", map[string]string{"path": dir}, &loaded); err != nil {
-					failures = append(failures, fmt.Errorf("install %s in %s: %w", repo, b.Name, err))
+			for _, b := range a.Config.Browsers {
+				if b.Mode != "managed" {
+					if err := a.prepareExisting(b, e, dir, revision); err != nil {
+						failures = append(failures, err)
+					}
 					continue
 				}
-				a.State.Installed[key] = Installed{revision, dir, loaded.ID}
-				fmt.Println("Installed", repo, "in", b.Name, revision)
-			}
-			if err = a.restore(c, b, e, a.State.Installed[key]); err != nil {
-				failures = append(failures, fmt.Errorf("restore %s: %w", repo, err))
+				c := clients[b.Name]
+				if c == nil {
+					continue
+				}
+				key := b.Name + "/" + repo
+				old := a.State.Installed[key]
+				// Loading the same directory also restores extensions removed outside the manager.
+				if old.Revision != revision || old.ID == "" || !present[b.Name][old.ID] {
+					var loaded struct {
+						ID string `json:"id"`
+					}
+					if err = c.call("Extensions.loadUnpacked", map[string]string{"path": dir}, &loaded); err != nil {
+						failures = append(failures, fmt.Errorf("install %s in %s: %w", repo, b.Name, err))
+						continue
+					}
+					a.State.Installed[key] = Installed{revision, dir, loaded.ID}
+					fmt.Println("Installed", repo, "in", b.Name, revision)
+				}
+				if err = a.restore(c, b, e, a.State.Installed[key]); err != nil {
+					failures = append(failures, fmt.Errorf("restore %s: %w", repo, err))
+				}
 			}
 		}
 	}
@@ -488,6 +651,9 @@ func (a *App) cycle() error {
 			}
 		}
 	}
+	if syncPackages && onlyRepo == "" {
+		a.prunePackages()
+	}
 	if err := a.save(); err != nil {
 		return err
 	}
@@ -504,15 +670,17 @@ const help = `AddonBridge — GitHub extension manager
   browser add NAME [PATH]       Chrome, Brave, Edge or Chromium
   profile NAME MODE DIRECTORY  Select existing profile (default) or managed mode
   install-page NAME            Open extensions page in the selected existing profile
+  install-browser NAME [REPO]   Load a prepared extension in the selected profile on Windows
   add OWNER/REPO [ASSET_GLOB]    Track the latest stable GitHub release ZIP
-  remove OWNER/REPO             Remove from managed browsers on next sync
+  remove OWNER/REPO [--keep-installed]  Remove from sync (optionally keep installed)
   settings OWNER/REPO on|off    Opt into local/sync extension storage sync
   interval MINUTES              Set automatic update interval (default 60)
   gist create|GIST_ID           Create or join an encrypted secret Gist
   start BROWSER                Open managed browser and synchronize once
   restart-browser BROWSER      Request the browser's built-in restart
-  sync                         Sync settings, packages and connected browsers
-  update                       Same as sync
+  sync [OWNER/REPO]            Sync settings, packages and connected browsers
+  update [OWNER/REPO]          Same as sync
+  check [OWNER/REPO]           Check latest release version without installing
   run [BROWSER]                Optionally open browser, then sync until Ctrl+C
   status                       Show configuration and browser connectivity
 

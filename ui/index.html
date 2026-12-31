@@ -35,7 +35,10 @@
       <div class="status-bar">
         <span id="status">正在连接管理程序…</span><span id="last-sync"></span>
       </div>
-      <div id="error" role="alert" hidden></div>
+      <div id="error" role="alert" hidden>
+        <span id="error-text"></span>
+        <button id="error-dismiss" type="button" class="error-close" aria-label="关闭">×</button>
+      </div>
       <section id="extensions" class="tab">
         <div class="section-title">
           <h2>GitHub 扩展</h2>
@@ -55,11 +58,14 @@
             ><label
               >安装包匹配规则<input
                 id="asset"
-                value="*chrome*.zip"
-                placeholder="*chrome*.zip"
-                required /></label
-            ><button class="primary" type="submit">添加扩展</button>
+                placeholder="留空自动识别，或如 *_chrome.zip"
+                autocomplete="off" /></label
+            ><div class="add-actions">
+              <button id="preview-add-assets" type="button">预览安装包</button>
+              <button class="primary" type="submit">添加扩展</button>
+            </div>
           </div>
+          <div id="add-asset-preview" class="candidate-bar" hidden></div>
         </form>
       </section>
       <section id="browsers" class="tab" hidden>

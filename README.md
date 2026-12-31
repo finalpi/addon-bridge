@@ -22,7 +22,9 @@ A lightweight desktop manager for browser extensions, with automatic package dow
 4. In **Extensions**, enter a repository in `OWNER/REPOSITORY` format and an asset filename or glob pattern. The pattern must match exactly one compiled extension ZIP.
 5. Select **Sync now** to prepare the package. In the extension card, copy the directory and select **Open extensions page**. Enable developer mode and choose **Load unpacked** with that directory. For an existing installation from the same directory, select **Reload** on its browser extension card.
 
-The default release asset pattern is `*chrome*.zip`, which selects packages such as `name_version_chrome.zip`. Edit the repository or pattern from an extension card when a project uses another naming convention. Each card shows installed and latest versions. **Check updates** queries GitHub without installing anything. **Sync now** downloads and applies selected updates.
+On Windows, select **Install pending extensions** under **Browsers** to load all prepared extensions into the selected existing profile. An extension card can install a single package. Keep the desktop unlocked and use an English or Simplified Chinese browser interface. AddonBridge opens the browser’s extensions page and folder picker, then waits for the extension to report that it loaded.
+
+Leave the asset pattern blank for automatic detection (which filters out source/Firefox/Safari/variant zips), or click **Preview assets** to pick a release ZIP and generate a glob pattern. Exclusion patterns such as `*chrome*.zip !*-lite.zip` are also supported. Each card shows installed and latest versions. **Check updates** queries GitHub without installing anything. **Sync now** downloads and applies selected updates.
 
 The dashboard opens in an installed browser. Closing the dashboard leaves the tray running. The tray menu provides immediate synchronization, pause/resume and exit. A separate managed-profile mode is available when explicitly selected.
 

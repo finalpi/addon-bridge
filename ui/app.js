@@ -6,31 +6,45 @@ if (fragment) {
 }
 const access = sessionStorage.getItem("access") || "";
 let state;
-let rendering = "";
+let extensionsSignature = "";
+let browsersSignature = "";
+let dismissedError = "";
+const dirtyBrowsers = new Set();
+
 async function request(path, body) {
+  const headers = { Authorization: `Bearer ${access}` };
+  if (body) headers["Content-Type"] = "application/json";
   const response = await fetch(path, {
     method: body ? "POST" : "GET",
-    headers: {
-      Authorization: `Bearer ${access}`,
-      "Content-Type": "application/json",
-    },
+    headers,
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!response.ok) throw new Error(await response.text());
+  if (!response.ok) throw new Error((await response.text()).trim());
   return response.json();
 }
-function showError(error) {
-  $("error").textContent = t(error.message);
+function showError(error, allowDismissed = false) {
+  const text = t(error.message || String(error));
+  if (!allowDismissed && dismissedError && dismissedError === text) return;
+  $("error-text").textContent = text;
   $("error").hidden = false;
 }
+function clearError() {
+  dismissedError = "";
+  $("error").hidden = true;
+}
+$("error-dismiss").onclick = () => {
+  dismissedError = $("error-text").textContent;
+  $("error").hidden = true;
+};
+
 async function act(action, values = {}) {
   try {
     await request("/api/action", { action, ...values });
-    $("error").hidden = true;
+    clearError();
     await refresh();
     return true;
   } catch (error) {
-    showError(error);
+    showError(error, true);
     return false;
   }
 }
@@ -47,16 +61,65 @@ function button(label, fn, className) {
   node.onclick = fn;
   return node;
 }
-function assetPattern(extension) {
-  return !extension.asset ||
-    extension.asset === "*.zip" ||
-    extension.asset === "*chrome*.zip"
-    ? "*chrome*.zip"
-    : extension.asset;
+function assetPatternValue(extension) {
+  if (!extension.asset || extension.asset === "*.zip" || extension.asset.toLowerCase() === "auto") {
+    return "";
+  }
+  return extension.asset;
+}
+function assetPatternLabel(extension) {
+  const value = assetPatternValue(extension);
+  return value || t("自动识别");
+}
+function releaseLatestVersion(release) {
+  return (release && (release.latestVersion || release.latest_version)) || "";
+}
+function releaseLatestAsset(release) {
+  return (release && (release.latestAsset || release.latest_asset)) || "";
 }
 function versionFromRevision(revision) {
   return revision ? revision.split("/")[0] : "—";
 }
+function generalizeAssetPattern(filename, tag) {
+  if (!filename) return "";
+  let pattern = filename;
+  if (tag) {
+    const cleanTag = tag.replace(/^v/i, "");
+    const variants = [tag, `v${cleanTag}`, cleanTag].filter(Boolean);
+    for (const v of variants) {
+      if (pattern.includes(v)) {
+        pattern = pattern.replace(v, "*");
+        break;
+      }
+    }
+  }
+  if (pattern === filename) {
+    pattern = pattern.replace(/v?\d+\.\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.]+)?/g, "*");
+  }
+  return pattern.replace(/\*+/g, "*");
+}
+
+function renderCandidateChips(container, candidates, tag, onPick, recommended = "") {
+  container.replaceChildren();
+  if (!candidates || !candidates.length) {
+    container.hidden = true;
+    return;
+  }
+  container.hidden = false;
+  container.append(element("span", "选择安装包：", "candidate-label"));
+  for (const name of candidates) {
+    const pattern = generalizeAssetPattern(name, tag);
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "candidate-chip" + (recommended && name === recommended ? " recommended" : "");
+    chip.textContent = name;
+    chip.title = `${t("安装包匹配规则")}: ${pattern}`;
+    chip.disabled = Boolean(state && state.busy);
+    chip.onclick = () => onPick(name, pattern);
+    container.append(chip);
+  }
+}
+
 function renderExtensions() {
   const list = $("extension-list");
   list.replaceChildren();
@@ -83,32 +146,63 @@ function renderExtensions() {
       ),
     );
     const details = element("div", null, "extension-details");
-    details.append(element("strong", extension.repo));
+    const titleLine = element("div", null, "extension-title-line");
+    titleLine.append(element("strong", extension.repo));
     const release = (state.releases || {})[extension.repo] || {};
+    const latestVer = releaseLatestVersion(release);
+    const latestAsset = releaseLatestAsset(release);
     const installedVersions = [];
+    const installedRawVersions = [];
     for (const [key, value] of Object.entries(state.installed || {})) {
-      if (key.endsWith("/" + extension.repo))
-        installedVersions.push(
-          `${key.split("/")[0]} ${versionFromRevision(value.revision)}`,
-        );
+      if (key.endsWith("/" + extension.repo)) {
+        const ver = versionFromRevision(value.revision);
+        installedVersions.push(`${key.split("/")[0]} ${ver}`);
+        installedRawVersions.push(ver);
+      }
     }
     for (const item of Object.values(state.existing || {})) {
-      if (item.repo === extension.repo && item.registeredRevision)
-        installedVersions.push(
-          `${item.browser} ${versionFromRevision(item.registeredRevision)}`,
-        );
+      if (item.repo === extension.repo && item.registeredRevision) {
+        const ver = versionFromRevision(item.registeredRevision);
+        installedVersions.push(`${item.browser} ${ver}`);
+        installedRawVersions.push(ver);
+      }
     }
-    const versionLine = `${t("已安装")}: ${installedVersions.length ? installedVersions.join(" · ") : t("未安装")}  |  ${t("最新")}: ${release.latestVersion || t("未检查")}`;
+    const hasUpdate =
+      Boolean(latestVer) &&
+      !release.error &&
+      (installedRawVersions.length === 0 ||
+        installedRawVersions.some((v) => v !== latestVer));
+    if (hasUpdate && installedRawVersions.length > 0) {
+      titleLine.append(
+        element("span", `${t("可更新")} ${latestVer}`, "update-badge"),
+      );
+    }
+    details.append(titleLine);
+
+    const versionLine = `${t("已安装")}: ${installedVersions.length ? installedVersions.join(" · ") : t("未安装")}  |  ${t("最新")}: ${latestVer || t("未检查")}`;
     details.append(element("p", versionLine));
     details.append(
       element(
         "p",
-        `${t("安装包")}: ${assetPattern(extension)}${release.latestAsset ? ` · ${release.latestAsset}` : ""}`,
+        `${t("安装包")}: ${assetPatternLabel(extension)}${latestAsset ? ` · ${latestAsset}` : ""}`,
       ),
     );
-    if (release.error)
+    if (release.error) {
       details.append(element("p", release.error, "inline-error"));
+    }
+    if (release.candidates && release.candidates.length > 0) {
+      const bar = element("div", null, "candidate-bar");
+      renderCandidateChips(bar, release.candidates, latestVer, (_name, pattern) => {
+        act("edit", {
+          repo: extension.repo,
+          newRepo: extension.repo,
+          asset: pattern,
+        });
+      });
+      details.append(bar);
+    }
     row.append(details);
+
     const actions = element("div", null, "extension-actions");
     const settingsLabel = element("label", null, "check");
     const settingsInput = document.createElement("input");
@@ -125,31 +219,74 @@ function renderExtensions() {
       document.createTextNode(t("同步扩展设置")),
     );
     actions.append(settingsLabel);
-    actions.append(button("检查更新", () => act("check"), "small-action"));
+    if (hasUpdate) {
+      actions.append(
+        button(
+          "更新此扩展",
+          () => act("sync", { repo: extension.repo }),
+          "small-action primary",
+        ),
+      );
+    }
+    actions.append(
+      button(
+        "检查更新",
+        () => act("check", { repo: extension.repo }),
+        "small-action",
+      ),
+    );
     actions.append(
       button("编辑", () => showEditForm(extension, row), "small-action"),
     );
     actions.append(
-      button(
-        "移除",
-        () => {
-          if (
-            confirm(
-              currentLanguage === "zh-CN"
-                ? `移除 ${extension.repo}？已接入的扩展下次连接时会卸载。`
-                : `Remove ${extension.repo}? Connected copies will uninstall on their next connection.`,
-            )
-          )
-            act("remove", { repo: extension.repo });
-        },
-        "delete",
-      ),
+      button("移除", () => showRemoveConfirm(extension, row), "delete"),
     );
     row.append(actions);
     list.append(row);
     renderExistingInstallations(list, extension);
   }
 }
+
+function showRemoveConfirm(extension, row) {
+  const existing = document.querySelector(
+    `.remove-confirm[data-repo="${CSS.escape(extension.repo)}"]`,
+  );
+  if (existing) {
+    existing.remove();
+    return;
+  }
+  const panel = element("div", null, "card remove-confirm");
+  panel.dataset.repo = extension.repo;
+  panel.append(
+    element(
+      "p",
+      currentLanguage === "zh-CN"
+        ? `移除 ${extension.repo}：选择仅停止同步并保留浏览器中已安装的扩展，或同步卸载浏览器中的副本。`
+        : `Remove ${extension.repo}: choose whether to stop managing while keeping it installed, or also uninstall connected browser copies.`,
+    ),
+  );
+  const controls = element("div", null, "confirm-actions");
+  controls.append(
+    button("仅取消托管（保留扩展）", () => {
+      panel.remove();
+      act("remove", { repo: extension.repo, value: "keep" });
+    }),
+  );
+  controls.append(
+    button(
+      "移除并卸载",
+      () => {
+        panel.remove();
+        act("remove", { repo: extension.repo, value: "uninstall" });
+      },
+      "danger",
+    ),
+  );
+  controls.append(button("取消", () => panel.remove()));
+  panel.append(controls);
+  row.after(panel);
+}
+
 function showEditForm(extension, row) {
   const existing = Array.from(
     document.querySelectorAll(".extension-edit"),
@@ -160,6 +297,7 @@ function showEditForm(extension, row) {
   }
   const form = element("form", null, "card extension-edit");
   form.dataset.repo = extension.repo;
+  const fields = element("div", null, "extension-edit-grid");
   const repoLabel = element("label", t("仓库"));
   const repoInput = document.createElement("input");
   repoInput.name = "repo";
@@ -169,10 +307,13 @@ function showEditForm(extension, row) {
   const assetLabel = element("label", t("安装包匹配规则"));
   const assetInput = document.createElement("input");
   assetInput.name = "asset";
-  assetInput.required = true;
-  assetInput.value = assetPattern(extension);
+  assetInput.placeholder = t("留空自动识别，或如 *_chrome.zip");
+  assetInput.value = assetPatternValue(extension);
   assetLabel.append(assetInput);
-  const actions = document.createElement("div");
+  const actions = element("div", null, "edit-buttons");
+  const previewBtn = document.createElement("button");
+  previewBtn.type = "button";
+  previewBtn.textContent = t("预览安装包");
   const save = document.createElement("button");
   save.type = "submit";
   save.className = "primary";
@@ -181,11 +322,44 @@ function showEditForm(extension, row) {
   cancel.type = "button";
   cancel.className = "cancel-edit";
   cancel.textContent = t("取消");
-  actions.append(save, cancel);
-  form.append(repoLabel, assetLabel, actions);
+  actions.append(previewBtn, save, cancel);
+  fields.append(repoLabel, assetLabel, actions);
+  const previewBar = element("div", null, "candidate-bar");
+  previewBar.hidden = true;
+  form.append(fields, previewBar);
+
+  previewBtn.onclick = async () => {
+    const targetRepo = repoInput.value.trim();
+    if (!targetRepo) return;
+    previewBtn.disabled = true;
+    try {
+      const info = await request("/api/action", {
+        action: "preview-assets",
+        repo: targetRepo,
+      });
+      renderCandidateChips(
+        previewBar,
+        info.assets,
+        info.tag,
+        (_name, pattern) => {
+          assetInput.value = pattern;
+        },
+        info.recommended,
+      );
+      if (!info.assets || !info.assets.length) {
+        previewBar.hidden = false;
+        previewBar.textContent = t("未在最新 Release 中找到 ZIP 文件");
+      }
+    } catch (error) {
+      showError(error, true);
+    } finally {
+      previewBtn.disabled = false;
+    }
+  };
   form.onsubmit = (event) => {
     event.preventDefault();
     const data = new FormData(form);
+    form.remove();
     act("edit", {
       repo: extension.repo,
       newRepo: data.get("repo").trim(),
@@ -195,10 +369,25 @@ function showEditForm(extension, row) {
   cancel.onclick = () => form.remove();
   row.after(form);
 }
+
+function existingStatusText(item) {
+  const seen = Boolean(item.activeRevision);
+  const current = item.activeRevision === item.revision;
+  const recent = seen && Date.now() - new Date(item.seen).getTime() < 180000;
+  return !seen
+    ? "等待在浏览器中加载"
+    : !current
+      ? "等待重新加载"
+      : recent
+        ? "已连接"
+        : "等待浏览器连接";
+}
+
 function renderExistingInstallations(list, extension) {
   const existing = Object.values(state.existing || {}).filter(
     (item) =>
       item.repo === extension.repo &&
+      item.status !== "detached" &&
       state.browsers.some(
         (b) =>
           b.name === item.browser &&
@@ -209,34 +398,61 @@ function renderExistingInstallations(list, extension) {
   for (const item of existing) {
     const block = element("div", null, "existing-install");
     const seen = Boolean(item.activeRevision);
-    const current = item.activeRevision === item.revision;
-    const recent = seen && Date.now() - new Date(item.seen).getTime() < 180000;
-    const status = !seen ? "等待在浏览器中加载"
-      : !current ? "等待重新加载"
-      : recent ? "已连接" : "等待浏览器连接";
-    block.append(element("strong", `${item.browser} · ${item.profile} · ${t(status)}`));
+    const status = existingStatusText(item);
+    const heading = element("strong", `${item.browser} · ${item.profile} · ${t(status)}`);
+    heading.dataset.existingStatus = `${item.browser}@${item.profile}/${item.repo}`;
+    block.append(heading);
     const path = element("input");
     path.value = item.path;
     path.readOnly = true;
     path.setAttribute("aria-label", "扩展加载目录");
     block.append(path);
     const controls = element("div", null, "install-controls");
+    const copyBtn = button("复制目录", async () => {
+      try {
+        await navigator.clipboard.writeText(item.path);
+        const orig = copyBtn.textContent;
+        copyBtn.textContent = t("已复制 ✓");
+        copyBtn.classList.add("copied");
+        setTimeout(() => {
+          copyBtn.textContent = orig;
+          copyBtn.classList.remove("copied");
+        }, 1800);
+      } catch (error) {
+        path.select();
+        showError(new Error("请选中上方目录并复制"), true);
+      }
+    });
+    controls.append(copyBtn);
+    if (!seen && state.automaticInstall) {
+      controls.append(
+        button("自动安装到此资料", () =>
+          act("install-browser", { browser: item.browser, repo: item.repo }),
+        ),
+      );
+    }
     controls.append(
-      button("复制目录", async () => {
-        try {
-          await navigator.clipboard.writeText(item.path);
-        } catch (error) {
-          path.select();
-          showError(new Error("请选中上方目录并复制"));
-        }
-      }),
+      button("打开扩展管理页", () =>
+        act("install-page", { browser: item.browser }),
+      ),
     );
-    controls.append(button("打开扩展管理页", () => act("install-page", { browser: item.browser })));
     block.append(controls);
-    block.append(element("p", "已安装时点击扩展卡片上的重新加载。首次安装请选择加载已解压的扩展程序，并使用上方目录。", "hint"));
     list.append(block);
   }
 }
+
+function updateExistingStatusesInPlace() {
+  for (const item of Object.values(state.existing || {})) {
+    const key = `${item.browser}@${item.profile}/${item.repo}`;
+    const heading = document.querySelector(
+      `[data-existing-status="${CSS.escape(key)}"]`,
+    );
+    if (heading) {
+      heading.textContent = `${item.browser} · ${item.profile} · ${t(existingStatusText(item))}`;
+    }
+  }
+}
+
 function renderBrowsers() {
   const list = $("browser-list");
   list.replaceChildren();
@@ -293,16 +509,21 @@ function renderBrowsers() {
       profile.disabled = mode.value === "managed";
       mode.onchange = () => {
         profile.disabled = mode.value === "managed";
+        dirtyBrowsers.add(browser.name);
+      };
+      profile.onchange = () => {
+        dirtyBrowsers.add(browser.name);
       };
       card.append(mode, profile);
       card.append(
-        button("应用资料选择", () =>
+        button("应用资料选择", () => {
+          dirtyBrowsers.delete(browser.name);
           act("profile", {
             browser: browser.name,
             mode: mode.value,
             profile: profile.value,
-          }),
-        ),
+          });
+        }),
       );
     }
     const control = button(
@@ -316,6 +537,20 @@ function renderBrowsers() {
       state.busy || (!browser.available && !browser.configured);
     card.append(control);
     if (browser.configured && browser.mode !== "managed") {
+      const waiting = Object.values(state.existing || {}).some(
+        (item) =>
+          item.browser === browser.name &&
+          item.profile === browser.profile &&
+          item.status !== "detached" &&
+          !item.activeRevision,
+      );
+      if (waiting && state.automaticInstall) {
+        card.append(
+          button("安装待加载扩展", () =>
+            act("install-browser", { browser: browser.name }),
+          ),
+        );
+      }
       card.append(
         button("重启浏览器", () =>
           act("restart-browser", { browser: browser.name }),
@@ -325,6 +560,39 @@ function renderBrowsers() {
     list.append(card);
   }
 }
+
+function stableExistingSummary(existing) {
+  const result = {};
+  for (const [k, v] of Object.entries(existing || {})) {
+    result[k] = {
+      repo: v.repo,
+      browser: v.browser,
+      profile: v.profile,
+      path: v.path,
+      revision: v.revision,
+      activeRevision: v.activeRevision,
+      registeredRevision: v.registeredRevision,
+      status: v.status,
+    };
+  }
+  return result;
+}
+
+function isErrorShownInline(message) {
+  if (!message || !state || !state.releases) return false;
+  const inlineErrors = new Set(
+    Object.values(state.releases)
+      .map((r) => (r.error || "").trim())
+      .filter(Boolean),
+  );
+  if (!inlineErrors.size) return false;
+  const lines = message
+    .split("\n")
+    .map((line) => line.replace(/^Error:\s*/i, "").trim())
+    .filter(Boolean);
+  return lines.length > 0 && lines.every((line) => inlineErrors.has(line));
+}
+
 async function refresh() {
   try {
     state = await request("/api/state");
@@ -352,28 +620,54 @@ async function refresh() {
       $("gist-id").value = state.gist;
     if (document.activeElement !== $("interval"))
       $("interval").value = state.interval;
-    if (state.failed) showError(new Error(state.message));
-    for (const node of document.querySelectorAll("form button,#sync-now"))
+    if (state.failed) {
+      if (isErrorShownInline(state.message)) {
+        showError(new Error("部分扩展检查或同步失败，请查看下方卡片详情。"));
+      } else {
+        showError(new Error(state.message));
+      }
+    }
+    for (const node of document.querySelectorAll("form button,#sync-now,#check-updates"))
       node.disabled = state.busy;
     $("gist-create").disabled = state.busy || Boolean(state.gist);
-    const signature = JSON.stringify([
+
+    const stableExisting = stableExistingSummary(state.existing);
+    const nextExtSig = JSON.stringify([
       state.extensions,
       state.installed,
-      state.existing,
+      stableExisting,
       state.releases,
       state.browsers,
+      state.automaticInstall,
       state.busy,
       state.language,
     ]);
-    if (signature !== rendering) {
-      rendering = signature;
+    const hasOpenEditor = Boolean(
+      document.querySelector(".extension-edit, .remove-confirm"),
+    );
+    if (nextExtSig !== extensionsSignature && !hasOpenEditor) {
+      extensionsSignature = nextExtSig;
       renderExtensions();
+    } else {
+      updateExistingStatusesInPlace();
+    }
+
+    const nextBrowserSig = JSON.stringify([
+      state.browsers,
+      stableExisting,
+      state.automaticInstall,
+      state.busy,
+      state.language,
+    ]);
+    if (nextBrowserSig !== browsersSignature && dirtyBrowsers.size === 0) {
+      browsersSignature = nextBrowserSig;
       renderBrowsers();
     }
   } catch (error) {
     showError(error);
   }
 }
+
 document.querySelectorAll("[data-tab]").forEach(
   (node) =>
     (node.onclick = () => {
@@ -391,15 +685,54 @@ $("check-updates").onclick = () => act("check");
 $("pause").onclick = () => act("pause");
 $("startup-toggle").onchange = () =>
   act("startup", { value: $("startup-toggle").checked ? "on" : "off" });
+
+$("preview-add-assets").onclick = async () => {
+  const repo = $("repo").value.trim();
+  if (!repo) {
+    $("repo").focus();
+    return;
+  }
+  const btn = $("preview-add-assets");
+  const bar = $("add-asset-preview");
+  btn.disabled = true;
+  try {
+    const info = await request("/api/action", {
+      action: "preview-assets",
+      repo,
+    });
+    renderCandidateChips(
+      bar,
+      info.assets,
+      info.tag,
+      (_name, pattern) => {
+        $("asset").value = pattern;
+      },
+      info.recommended,
+    );
+    if (!info.assets || !info.assets.length) {
+      bar.hidden = false;
+      bar.textContent = t("未在最新 Release 中找到 ZIP 文件");
+    }
+  } catch (error) {
+    showError(error, true);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
 $("add-form").onsubmit = async (event) => {
   event.preventDefault();
   if (
     await act("add", {
       repo: $("repo").value.trim(),
-      asset: $("asset").value.trim() || "*chrome*.zip",
+      asset: $("asset").value.trim(),
     })
-  )
+  ) {
     $("repo").value = "";
+    $("asset").value = "";
+    $("add-asset-preview").hidden = true;
+    $("add-asset-preview").replaceChildren();
+  }
 };
 $("interval-form").onsubmit = (event) => {
   event.preventDefault();
@@ -435,7 +768,7 @@ $("export-sync").onclick = async () => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (error) {
-    showError(error);
+    showError(error, true);
   }
 };
 $("import-sync").onchange = async () => {
@@ -444,10 +777,10 @@ $("import-sync").onchange = async () => {
   try {
     const configuration = JSON.parse(await file.text());
     if (!configuration.githubToken || !configuration.password || !configuration.gist) throw new Error("配置文件缺少 Gist、Token 或密码");
-    if (!confirm("导入将替换当前的 Gist、GitHub Token、同步密码和浏览器清单，是否继续？")) return;
+    if (!confirm(t("导入将替换当前的 Gist、GitHub Token、同步密码和浏览器清单，是否继续？"))) return;
     await act("import-sync", { value: JSON.stringify(configuration) });
   } catch (error) {
-    showError(new Error("同步配置文件无效或无法读取"));
+    showError(new Error("同步配置文件无效或无法读取"), true);
   } finally {
     $("import-sync").value = "";
   }

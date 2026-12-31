@@ -14,22 +14,32 @@ import (
 )
 
 type Record struct {
-	Counter uint64          `json:"counter"`
-	Device  string          `json:"device"`
-	Deleted bool            `json:"deleted,omitempty"`
-	Value   json.RawMessage `json:"value,omitempty"`
+	Counter   uint64          `json:"counter"`
+	Device    string          `json:"device"`
+	Deleted   bool            `json:"deleted,omitempty"`
+	DeletedAt int64           `json:"deletedAt,omitempty"`
+	Value     json.RawMessage `json:"value,omitempty"`
 }
 type Extension struct {
 	Repo     string `json:"repo"`
 	Asset    string `json:"asset"`
 	Settings bool   `json:"settings"`
 }
+type ReleaseAsset struct {
+	Name   string `json:"name"`
+	URL    string `json:"url"`
+	APIURL string `json:"apiUrl,omitempty"`
+	Digest string `json:"digest,omitempty"`
+}
 type ReleaseStatus struct {
-	LatestVersion  string    `json:"latest_version,omitempty"`
-	LatestAsset    string    `json:"latest_asset,omitempty"`
-	LatestRevision string    `json:"latest_revision,omitempty"`
-	CheckedAt      time.Time `json:"checked_at,omitempty"`
-	Error          string    `json:"error,omitempty"`
+	LatestVersion  string         `json:"latestVersion,omitempty"`
+	LatestAsset    string         `json:"latestAsset,omitempty"`
+	LatestRevision string         `json:"latestRevision,omitempty"`
+	CheckedAt      time.Time      `json:"checkedAt,omitempty"`
+	ETag           string         `json:"etag,omitempty"`
+	Assets         []ReleaseAsset `json:"assets,omitempty"`
+	Candidates     []string       `json:"candidates,omitempty"`
+	Error          string         `json:"error,omitempty"`
 }
 type Browser struct {
 	Name       string `json:"name"`
@@ -48,23 +58,39 @@ type Installed struct {
 	ID       string `json:"id"`
 }
 type State struct {
-	Existing     map[string]ExistingInstall            `json:"existing,omitempty"`
-	Releases     map[string]ReleaseStatus              `json:"releases,omitempty"`
-	UploadedHash string                                `json:"uploaded_hash,omitempty"`
-	Schema       int                                   `json:"schema"`
-	Clock        uint64                                `json:"clock"`
-	Records      map[string]Record                     `json:"records"`
-	Installed    map[string]Installed                  `json:"installed"`
-	Baselines    map[string]map[string]json.RawMessage `json:"baselines"`
+	Existing       map[string]ExistingInstall            `json:"existing,omitempty"`
+	Releases       map[string]ReleaseStatus              `json:"releases,omitempty"`
+	GistFileHashes map[string]string                     `json:"gist_file_hashes,omitempty"`
+	UploadedHash   string                                `json:"uploaded_hash,omitempty"`
+	Schema         int                                   `json:"schema"`
+	Clock          uint64                                `json:"clock"`
+	Records        map[string]Record                     `json:"records"`
+	Installed      map[string]Installed                  `json:"installed"`
+	Baselines      map[string]map[string]json.RawMessage `json:"baselines"`
 }
 type App struct {
-	Root   string
-	Config Config
-	State  State
+	Root     string
+	Config   Config
+	State    State
+	Token    string
+	Password string
 }
 
 var repoPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 var devicePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+func (a *App) token() string {
+	if a != nil && a.Token != "" {
+		return a.Token
+	}
+	return osToken()
+}
+func (a *App) secret() string {
+	if a != nil && a.Password != "" {
+		return a.Password
+	}
+	return password()
+}
 
 func atomicJSON(path string, value any) error {
 	data, err := json.MarshalIndent(value, "", "  ")
@@ -110,7 +136,7 @@ func openApp(root string) (*App, error) {
 	if !devicePattern.MatchString(a.Config.Device) {
 		return nil, fmt.Errorf("invalid device ID")
 	}
-	a.State = State{Schema: 1, Records: map[string]Record{}, Installed: map[string]Installed{}, Baselines: map[string]map[string]json.RawMessage{}, Releases: map[string]ReleaseStatus{}}
+	a.State = State{Schema: 1, Records: map[string]Record{}, Installed: map[string]Installed{}, Baselines: map[string]map[string]json.RawMessage{}, Releases: map[string]ReleaseStatus{}, GistFileHashes: map[string]string{}}
 	err := readJSON(filepath.Join(root, "state.json"), &a.State)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -123,6 +149,9 @@ func openApp(root string) (*App, error) {
 	}
 	if a.State.Releases == nil {
 		a.State.Releases = map[string]ReleaseStatus{}
+	}
+	if a.State.GistFileHashes == nil {
+		a.State.GistFileHashes = map[string]string{}
 	}
 	for i := range a.Config.Browsers {
 		b := &a.Config.Browsers[i]
@@ -159,8 +188,12 @@ func (a *App) put(key string, value any, deleted bool) {
 	if ok && old.Deleted == deleted && equal(old.Value, data) {
 		return
 	}
+	var deletedAt int64
+	if deleted {
+		deletedAt = time.Now().Unix()
+	}
 	a.State.Clock++
-	a.State.Records[key] = Record{a.State.Clock, a.Config.Device, deleted, data}
+	a.State.Records[key] = Record{Counter: a.State.Clock, Device: a.Config.Device, Deleted: deleted, DeletedAt: deletedAt, Value: data}
 }
 func newer(x, y Record) bool {
 	return x.Counter > y.Counter || (x.Counter == y.Counter && x.Device > y.Device)
@@ -190,6 +223,21 @@ func (a *App) merge(records map[string]Record) error {
 		}
 	}
 	return nil
+}
+func (a *App) pruneTombstones(remoteLive map[string]bool, maxAge time.Duration) {
+	if maxAge <= 0 {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge).Unix()
+	for key, r := range a.State.Records {
+		if !r.Deleted || r.DeletedAt == 0 || r.DeletedAt > cutoff {
+			continue
+		}
+		if remoteLive[key] {
+			continue
+		}
+		delete(a.State.Records, key)
+	}
 }
 func (a *App) extensions() map[string]Extension {
 	result := map[string]Extension{}

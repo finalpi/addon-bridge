@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -72,28 +73,14 @@ func (d *desktopState) clearCredentials() error {
 	}
 	return nil
 }
-func (d *desktopState) child(args ...string) error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
+func (d *desktopState) runAction(args ...string) error {
+	if os.Getenv("ADDONBRIDGE_TEST_CHILD") == "1" && len(args) > 0 && args[0] == "sync" {
+		return nil
 	}
-	cmd := exec.Command(exe, args...)
 	d.mu.Lock()
 	creds := d.credentials
 	d.mu.Unlock()
-	cmd.Env = append(os.Environ(), "ADDONBRIDGE_HOME="+d.root)
-	if creds.Token != "" {
-		cmd.Env = append(cmd.Env, "ADDONBRIDGE_GITHUB_TOKEN="+creds.Token)
-	}
-	if creds.Password != "" {
-		cmd.Env = append(cmd.Env, "ADDONBRIDGE_PASSWORD="+creds.Password)
-	}
-	hideConsole(cmd)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s", strings.TrimSpace(string(output)))
-	}
-	return nil
+	return runCommand(d.root, creds, args)
 }
 func (d *desktopState) enqueue(args []string) bool {
 	d.mu.Lock()
@@ -111,11 +98,21 @@ func (d *desktopState) worker() {
 	for {
 		select {
 		case args := <-d.jobs:
-			err := d.child(args...)
+			err := d.runAction(args...)
 			if err == nil {
 				switch args[0] {
-				case "add", "edit", "remove", "settings", "browser", "profile":
-					err = d.child("sync")
+				case "add":
+					if len(args) >= 2 {
+						err = d.runAction("sync", normalizeRepo(args[1]))
+					}
+				case "edit":
+					if len(args) >= 3 {
+						err = d.runAction("sync", normalizeRepo(args[2]))
+					}
+				case "remove", "settings", "interval":
+					err = d.runAction("sync-gist")
+				case "browser", "profile":
+					err = d.runAction("sync")
 				}
 			}
 			d.mu.Lock()
@@ -184,6 +181,11 @@ func (d *desktopState) setStartup(enabled bool) error {
 	d.startOnLogin = enabled
 	return nil
 }
+func (d *desktopState) authorizePanel(r *http.Request) bool {
+	expected := "Bearer " + d.token
+	actual := r.Header.Get("Authorization")
+	return len(actual) == len(expected) && subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) == 1
+}
 func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/bridge/") {
 		d.serveBridge(w, r)
@@ -218,7 +220,7 @@ func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 		w.Write(data)
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+d.token {
+	if !d.authorizePanel(r) {
 		http.Error(w, "请从托盘重新打开管理面板", 401)
 		return
 	}
@@ -256,7 +258,25 @@ func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		startOnLogin := d.startOnLogin
 		d.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]any{"language": language, "languagePreference": languagePreference, "busy": busy, "paused": paused, "startOnLogin": startOnLogin, "message": message, "failed": failed, "lastSync": last, "credentials": hasCredentials, "gist": a.Config.Gist, "extensions": a.extensions(), "installed": a.State.Installed, "existing": a.State.Existing, "releases": a.State.Releases, "browsers": browsers, "interval": interval})
+		json.NewEncoder(w).Encode(map[string]any{
+			"language":           language,
+			"languagePreference": languagePreference,
+			"busy":               busy,
+			"paused":             paused,
+			"startOnLogin":       startOnLogin,
+			"automaticInstall":   runtime.GOOS == "windows",
+			"message":            message,
+			"failed":             failed,
+			"lastSync":           last,
+			"credentials":        hasCredentials,
+			"gist":               a.Config.Gist,
+			"extensions":         a.extensions(),
+			"installed":          a.State.Installed,
+			"existing":           a.State.Existing,
+			"releases":           a.State.Releases,
+			"browsers":           browsers,
+			"interval":           interval,
+		})
 		return
 	}
 	if r.URL.Path != "/api/action" || r.Method != "POST" {
@@ -295,15 +315,48 @@ func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 		if d.refreshTray != nil {
 			d.refreshTray()
 		}
-	case "copy-password":
+	case "preview-assets":
+		repo := normalizeRepo(input.Repo)
+		if !repoPattern.MatchString(repo) {
+			http.Error(w, "invalid GitHub repository", 400)
+			return
+		}
+		a, err := openApp(d.root)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
 		d.mu.Lock()
-		secret := d.credentials.Password
+		a.Token = d.credentials.Token
+		a.Password = d.credentials.Password
 		d.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]string{"password": secret})
+		tag, assets, _, err := a.fetchLatestRelease(repo, false)
+		if err != nil {
+			http.Error(w, err.Error(), 502)
+			return
+		}
+		zipNames := make([]string, 0, len(assets))
+		for _, item := range assets {
+			if strings.HasSuffix(strings.ToLower(item.Name), ".zip") {
+				zipNames = append(zipNames, item.Name)
+			}
+		}
+		recommended := ""
+		if matched, _, matchErr := filterReleaseAssets(assets, ""); matchErr == nil && len(matched) == 1 {
+			recommended = matched[0].Name
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"repo":        repo,
+			"tag":         tag,
+			"assets":      zipNames,
+			"recommended": recommended,
+		})
 		return
-
 	case "sync":
 		args = []string{"sync"}
+		if input.Repo != "" {
+			args = append(args, input.Repo)
+		}
 	case "pause":
 		d.togglePause()
 	case "startup":
@@ -319,18 +372,18 @@ func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 		args = []string{"restart-browser", input.Browser}
 	case "add":
 		args = []string{"add", input.Repo, input.Asset}
-		if input.Asset == "" {
-			args = args[:2]
-		}
 	case "remove":
 		args = []string{"remove", input.Repo}
+		if input.Value == "keep" {
+			args = append(args, "--keep-installed")
+		}
 	case "edit":
 		args = []string{"edit", input.Repo, input.NewRepo, input.Asset}
-		if input.Asset == "" {
-			args = args[:3]
-		}
 	case "check":
 		args = []string{"check"}
+		if input.Repo != "" {
+			args = append(args, input.Repo)
+		}
 	case "settings":
 		args = []string{"settings", input.Repo, input.Value}
 	case "browser":
@@ -341,6 +394,11 @@ func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 		args = []string{"profile", input.Browser, input.Mode, input.Profile}
 	case "install-page":
 		args = []string{"install-page", input.Browser}
+	case "install-browser":
+		args = []string{"install-browser", input.Browser}
+		if input.Repo != "" {
+			args = append(args, input.Repo)
+		}
 	case "interval":
 		args = []string{"interval", input.Value}
 	case "gist":
@@ -358,9 +416,17 @@ func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "同步凭据尚未完整设置", 400)
 			return
 		}
+		exportedBrowsers := make([]map[string]string, 0, len(a.Config.Browsers))
+		for _, b := range a.Config.Browsers {
+			exportedBrowsers = append(exportedBrowsers, map[string]string{
+				"name":    b.Name,
+				"mode":    b.Mode,
+				"profile": b.Profile,
+			})
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Disposition", "attachment; filename=addonbridge-sync.json")
-		json.NewEncoder(w).Encode(map[string]any{"version": "1", "gist": a.Config.Gist, "githubToken": creds.Token, "password": creds.Password, "browsers": a.Config.Browsers})
+		json.NewEncoder(w).Encode(map[string]any{"version": "1", "gist": a.Config.Gist, "githubToken": creds.Token, "password": creds.Password, "browsers": exportedBrowsers})
 		return
 	case "import-sync":
 		var syncInfo struct {
@@ -390,7 +456,10 @@ func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 		d.mu.Unlock()
 		a.Config.Gist = syncInfo.Gist
 		if len(syncInfo.Browsers) > 0 {
-			a.Config.Browsers = syncInfo.Browsers
+			resolved := resolveImportedBrowsers(syncInfo.Browsers)
+			if len(resolved) > 0 {
+				a.Config.Browsers = resolved
+			}
 		}
 		if err := a.saveConfig(); err != nil {
 			http.Error(w, "无法保存 Gist 配置", 500)
@@ -429,6 +498,11 @@ func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 		d.message = "凭据已设置"
 		d.failed = false
 		d.mu.Unlock()
+		// Clear cached Gist file hashes so next pull re-verifies decryption with the new password.
+		if a, err := openApp(d.root); err == nil {
+			a.State.GistFileHashes = map[string]string{}
+			a.save()
+		}
 	default:
 		http.Error(w, "Unknown action", 400)
 		return
@@ -439,15 +513,60 @@ func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 }
-func openPanel(address string) {
+
+func resolveImportedBrowsers(imported []Browser) []Browser {
+	result := make([]Browser, 0, len(imported))
+	seen := map[string]bool{}
+	for _, b := range imported {
+		if b.Name != "chrome" && b.Name != "brave" && b.Name != "edge" && b.Name != "chromium" {
+			continue
+		}
+		if seen[b.Name] {
+			continue
+		}
+		exe, err := browserExecutable(b.Name)
+		if err != nil {
+			// Fallback to imported executable only if it actually exists on this machine.
+			if b.Executable == "" {
+				continue
+			}
+			if _, statErr := os.Stat(b.Executable); statErr != nil {
+				continue
+			}
+			exe = b.Executable
+		}
+		mode := b.Mode
+		if mode != "existing" && mode != "managed" {
+			mode = "existing"
+		}
+		profile := b.Profile
+		if mode == "existing" && !validProfile(b.Name, profile) {
+			profile = defaultProfile(b.Name)
+		}
+		seen[b.Name] = true
+		result = append(result, Browser{Name: b.Name, Executable: exe, Mode: mode, Profile: profile})
+	}
+	return result
+}
+
+func openPanel(root, address string) {
 	var cmd *exec.Cmd
-	if exe, err := browserExecutable("chrome"); err == nil {
-		cmd = exec.Command(exe, address)
-	} else if exe, err := browserExecutable("edge"); err == nil {
-		cmd = exec.Command(exe, address)
-	} else if exe, err := browserExecutable("brave"); err == nil {
-		cmd = exec.Command(exe, address)
-	} else {
+	// Prefer a browser the user has already configured in AddonBridge.
+	if a, err := openApp(root); err == nil {
+		for _, b := range a.Config.Browsers {
+			if b.Executable != "" {
+				if _, statErr := os.Stat(b.Executable); statErr == nil {
+					if b.Mode != "managed" && b.Profile != "" && validProfile(b.Name, b.Profile) {
+						cmd = exec.Command(b.Executable, "--profile-directory="+b.Profile, address)
+					} else {
+						cmd = exec.Command(b.Executable, address)
+					}
+					break
+				}
+			}
+		}
+	}
+	if cmd == nil {
 		switch runtime.GOOS {
 		case "windows":
 			cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", address)
@@ -503,14 +622,14 @@ func desktop(root string, background bool) error {
 			return fmt.Errorf("invalid desktop endpoint")
 		}
 		if !background && appEnv("NO_OPEN") != "1" {
-			openPanel(endpoint.URL)
+			openPanel(root, endpoint.URL)
 		}
 		return nil
 	}
 	defer lock.Unlock()
 	d := &desktopState{root: root, token: randomID() + randomID(), jobs: make(chan []string, 1), stop: make(chan struct{}), message: "准备就绪"}
 	if _, err = os.Stat(filepath.Join(root, "config.json")); os.IsNotExist(err) {
-		if err = d.child("init"); err != nil {
+		if err = d.runAction("init"); err != nil {
 			return err
 		}
 	}
@@ -526,9 +645,12 @@ func desktop(root string, background bool) error {
 	readJSON(filepath.Join(root, "desktop-settings.json"), &prefs)
 	d.paused = prefs.Paused
 	d.startOnLogin = autostartEnabled()
-	listener, err := listenDesktop(root)
+	listener, rebound, err := listenDesktopWithRecovery(root)
 	if err != nil {
 		return err
+	}
+	if rebound {
+		d.message = d.text("Local bridge port was reassigned; reload extensions if they do not reconnect.", "本机桥接端口被占用并已自动更换，如扩展未重连请在扩展管理页点击重新加载。")
 	}
 	d.address = listener.Addr().String()
 	panel := "http://" + d.address + "/#" + d.token
@@ -544,7 +666,7 @@ func desktop(root string, background bool) error {
 	defer close(d.stop)
 	tray := systray.New().SetIcon(trayIcon()).SetTooltip("AddonBridge · 扩展管理")
 	menu := systray.NewMenu()
-	openItem := menu.Add(d.text("Open dashboard", "打开管理面板"), func() { openPanel(panel) })
+	openItem := menu.Add(d.text("Open dashboard", "打开管理面板"), func() { openPanel(root, panel) })
 	syncItem := menu.Add(d.text("Sync now", "立即同步"), func() { d.enqueue([]string{"sync"}) })
 	pauseItem := menu.Add(d.text("Pause / resume automatic sync", "暂停 / 恢复自动同步"), func() { d.togglePause() })
 	var startupItem *systray.MenuItem
@@ -590,9 +712,9 @@ func desktop(root string, background bool) error {
 		exitItem.SetLabel(d.text("Quit AddonBridge", "退出 AddonBridge"))
 	}
 	go server.Serve(listener)
-	tray.SetMenu(menu).OnClick(func() { openPanel(panel) }).Show()
+	tray.SetMenu(menu).OnClick(func() { openPanel(root, panel) }).Show()
 	if !background && appEnv("NO_OPEN") != "1" {
-		openPanel(panel)
+		openPanel(root, panel)
 	}
 	if !d.paused {
 		d.enqueue([]string{"sync"})

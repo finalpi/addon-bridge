@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -36,37 +37,167 @@ type BridgeConfig struct {
 	Secret  string `json:"secret"`
 }
 
+func renameWithRetry(source, target string) error {
+	attempts := 1
+	if runtime.GOOS == "windows" {
+		attempts = 6
+	}
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = os.Rename(source, target); err == nil {
+			return nil
+		}
+		if i+1 < attempts {
+			time.Sleep(time.Duration(i+1) * 150 * time.Millisecond)
+		}
+	}
+	return err
+}
+
+func removeAllWithRetry(path string) error {
+	attempts := 1
+	if runtime.GOOS == "windows" {
+		attempts = 6
+	}
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = os.RemoveAll(path); err == nil {
+			return nil
+		}
+		if i+1 < attempts {
+			time.Sleep(time.Duration(i+1) * 150 * time.Millisecond)
+		}
+	}
+	return err
+}
+
 func listenDesktop(root string) (net.Listener, error) {
+	listener, _, err := listenDesktopWithRecovery(root)
+	return listener, err
+}
+
+func listenDesktopWithRecovery(root string) (net.Listener, bool, error) {
 	file := filepath.Join(root, "bridge-server.json")
 	var cfg BridgeConfig
 	err := readJSON(file, &cfg)
 	if err == nil {
-		host, _, err := net.SplitHostPort(cfg.Address)
-		if err != nil || host != "127.0.0.1" || len(cfg.Secret) != 64 {
-			return nil, fmt.Errorf("invalid local bridge configuration")
+		host, _, splitErr := net.SplitHostPort(cfg.Address)
+		if splitErr != nil || host != "127.0.0.1" || len(cfg.Secret) != 64 {
+			return nil, false, fmt.Errorf("invalid local bridge configuration")
 		}
-		return net.Listen("tcp4", cfg.Address)
+		listener, listenErr := net.Listen("tcp4", cfg.Address)
+		if listenErr == nil {
+			return listener, false, nil
+		}
+		// Previous port is occupied (common after Windows reboot/WSL/Hyper-V); rebind and update worker scripts.
+		listener, listenErr = net.Listen("tcp4", "127.0.0.1:0")
+		if listenErr != nil {
+			return nil, false, listenErr
+		}
+		oldAddr := cfg.Address
+		cfg.Address = listener.Addr().String()
+		if saveErr := atomicJSON(file, cfg); saveErr != nil {
+			listener.Close()
+			return nil, false, saveErr
+		}
+		updateExistingBridgeAddress(root, oldAddr, cfg.Address)
+		return listener, true, nil
 	}
 	if !os.IsNotExist(err) {
-		return nil, err
+		return nil, false, err
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	cfg = BridgeConfig{listener.Addr().String(), randomID() + randomID()}
 	if err = atomicJSON(file, cfg); err != nil {
 		listener.Close()
-		return nil, err
+		return nil, false, err
 	}
-	return listener, nil
+	return listener, false, nil
 }
+
+func updateExistingBridgeAddress(root, oldAddr, newAddr string) {
+	if oldAddr == "" || newAddr == "" || oldAddr == newAddr {
+		return
+	}
+	a, err := openApp(root)
+	if err != nil {
+		return
+	}
+	oldPrefix := "http://" + oldAddr + "/bridge/"
+	newPrefix := "http://" + newAddr + "/bridge/"
+	for _, entry := range a.State.Existing {
+		if entry.Path == "" {
+			continue
+		}
+		var manifest map[string]any
+		if readJSON(filepath.Join(entry.Path, "manifest.json"), &manifest) != nil {
+			continue
+		}
+		bg, _ := manifest["background"].(map[string]any)
+		sw, _ := bg["service_worker"].(string)
+		if sw == "" {
+			continue
+		}
+		workerPath := filepath.Join(entry.Path, filepath.FromSlash(sw))
+		raw, err := os.ReadFile(workerPath)
+		if err != nil || !strings.Contains(string(raw), oldPrefix) {
+			continue
+		}
+		updated := strings.ReplaceAll(string(raw), oldPrefix, newPrefix)
+		tmp, err := os.CreateTemp(filepath.Dir(workerPath), ".worker-*")
+		if err != nil {
+			continue
+		}
+		tmpName := tmp.Name()
+		if tmp.Chmod(0600) == nil {
+			if _, wErr := tmp.WriteString(updated); wErr == nil && tmp.Close() == nil {
+				if replaceFile(tmpName, workerPath) == nil {
+					continue
+				}
+			} else {
+				tmp.Close()
+			}
+		} else {
+			tmp.Close()
+		}
+		os.Remove(tmpName)
+	}
+}
+
 func bridgeToken(secret, key string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(key))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 func existingKey(b Browser, repo string) string { return b.Name + "@" + b.Profile + "/" + repo }
+
+func (a *App) loadPreparedExtension(browser Browser, repo string) error {
+	key := existingKey(browser, repo)
+	entry := a.State.Existing[key]
+	directory := filepath.Join(a.Root, "existing", browser.Name, browser.Profile, repoName(repo))
+	if entry.Revision == "" || entry.Path != directory {
+		return fmt.Errorf("synchronize first to prepare the extension directory")
+	}
+	started := time.Now()
+	if err := installInBrowser(browser, directory); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if latest, err := openApp(a.Root); err == nil {
+			loaded := latest.State.Existing[key]
+			if loaded.Seen.After(started) && loaded.ActiveRevision == entry.Revision && loaded.ID == entry.ID {
+				return nil
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return fmt.Errorf("the extension did not report successful loading; check the browser's extensions page")
+}
+
 func extensionID(key string) (string, error) {
 	data, err := base64.StdEncoding.DecodeString(key)
 	if err != nil {
@@ -128,12 +259,16 @@ func allowBridgeConnection(manifest map[string]any) {
 		if len(fields) == 0 {
 			continue
 		}
-		if fields[0] == "connect-src" {
+		name := strings.ToLower(fields[0])
+		if name == "connect-src" {
+			if strings.Contains(line, "http://127.0.0.1:*") {
+				return
+			}
 			directives[i] = strings.ReplaceAll(line, "'none'", "") + " http://127.0.0.1:*"
 			csp["extension_pages"] = strings.Join(directives, ";")
 			return
 		}
-		if fields[0] == "default-src" {
+		if name == "default-src" {
 			fallback = strings.Join(fields[1:], " ")
 		}
 	}
@@ -232,24 +367,24 @@ func (a *App) prepareExistingAt(b Browser, e Extension, source, revision string)
 	// Recover a swap interrupted after moving the old directory.
 	if _, err = os.Stat(dest); os.IsNotExist(err) {
 		if _, err = os.Stat(backup); err == nil {
-			if err = os.Rename(backup, dest); err != nil {
+			if err = renameWithRetry(backup, dest); err != nil {
 				return err
 			}
 		}
 	}
-	if err = os.RemoveAll(backup); err != nil {
+	if err = removeAllWithRetry(backup); err != nil {
 		return err
 	}
 	existed := false
 	if _, err = os.Stat(dest); err == nil {
-		if err = os.Rename(dest, backup); err != nil {
+		if err = renameWithRetry(dest, backup); err != nil {
 			return err
 		}
 		existed = true
 	}
-	if err = os.Rename(stage, dest); err != nil {
+	if err = renameWithRetry(stage, dest); err != nil {
 		if existed {
-			os.Rename(backup, dest)
+			renameWithRetry(backup, dest)
 		}
 		return err
 	}
@@ -325,7 +460,11 @@ func (d *desktopState) serveBridge(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	installed = a.State.Existing[key]
+	installed, ok = a.State.Existing[key]
+	if !ok {
+		http.Error(w, "Unknown extension", 404)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	var msg BridgeMessage
 	if json.NewDecoder(r.Body).Decode(&msg) != nil {
@@ -333,6 +472,10 @@ func (d *desktopState) serveBridge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if installed.Status == "detached" {
+		json.NewEncoder(w).Encode(map[string]bool{"inactive": true})
+		return
+	}
 	if record, ok := a.State.Records["ext/"+installed.Repo]; ok && record.Deleted {
 		json.NewEncoder(w).Encode(map[string]bool{"remove": true})
 		return

@@ -32,15 +32,15 @@ func (a *App) bootstrapSync() error {
 	if err := keyring.Set(d.credentialService(), "gist", string(encoded)); err != nil {
 		return err
 	}
-	os.Setenv("ADDONBRIDGE_GITHUB_TOKEN", creds.Token)
-	os.Setenv("ADDONBRIDGE_PASSWORD", creds.Password)
+	a.Token = creds.Token
+	a.Password = creds.Password
 	if a.Config.Gist == "" {
 		content, err := seal(Snapshot{1, a.State.Records}, creds.Password)
 		if err != nil {
 			return err
 		}
 		body := map[string]any{"description": "AddonBridge encrypted extension catalog and settings", "public": false, "files": map[string]any{syncFilePrefix + a.Config.Device + ".json": map[string]string{"content": content}}}
-		data, err := request("POST", githubAPI+"/gists", body, true)
+		data, err := a.request("POST", githubAPI+"/gists", body, true)
 		if err != nil {
 			return err
 		}
@@ -58,6 +58,7 @@ func (a *App) bootstrapSync() error {
 			return err
 		}
 	}
+	a.State.GistFileHashes = map[string]string{}
 	if err := a.pull(); err != nil {
 		return err
 	}

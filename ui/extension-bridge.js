@@ -1,5 +1,18 @@
 // This script runs in the managed extension's own service-worker context.
+const ALARM_NAME = "__extensionsync";
 let running = false;
+
+async function ensureAlarm() {
+  try {
+    const existing = await chrome.alarms.get(ALARM_NAME);
+    if (!existing) {
+      chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+    }
+  } catch (error) {
+    chrome.alarms.create(ALARM_NAME, { periodInMinutes: 1 });
+  }
+}
+
 async function send(action, storage) {
   const response = await fetch(config.url, {
     method: "POST",
@@ -23,12 +36,18 @@ async function synchronize() {
   if (running) return;
   running = true;
   try {
+    await ensureAlarm();
     let response = await send("hello");
     if (response.remove) {
       await chrome.runtime.uninstallSelf({ showConfirmDialog: false });
       return;
     }
-    if (response.inactive) return;
+    if (response.inactive) {
+      try {
+        await chrome.alarms.clear(ALARM_NAME);
+      } catch (_) {}
+      return;
+    }
     if (response.settings) {
       response = await send("exchange", await readStorage());
       if (response.storage) {
@@ -51,9 +70,11 @@ async function synchronize() {
     running = false;
   }
 }
-chrome.alarms.create("__extensionsync", { periodInMinutes: 1 });
+ensureAlarm();
+// Re-check alarm after host extension initialization in case it calls chrome.alarms.clearAll().
+setTimeout(ensureAlarm, 5000);
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "__extensionsync") synchronize();
+  if (alarm.name === ALARM_NAME) synchronize();
 });
 chrome.runtime.onStartup.addListener(synchronize);
 chrome.runtime.onInstalled.addListener(synchronize);

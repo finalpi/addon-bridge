@@ -37,7 +37,7 @@ def build():
             (contents / "MacOS" / "AddonBridge").write_bytes(cli.read_bytes())
             (contents / "Info.plist").write_bytes(plistlib.dumps({
                 "CFBundleExecutable": "AddonBridge", "CFBundleIdentifier": "local.addonbridge.desktop",
-                "CFBundleName": "AddonBridge", "CFBundleVersion": "0.4.0",
+                "CFBundleName": "AddonBridge", "CFBundleVersion": "0.5.0",
                 "CFBundlePackageType": "APPL", "LSUIElement": True,
             }))
         for name in ("README.md", "README.zh-CN.md", "validation.json"):
@@ -57,7 +57,7 @@ def build():
         print(f"Built {system}-{arch}", flush=True)
     with zipfile.ZipFile(DIST / "addonbridge-source.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         for file in list(ROOT.iterdir()) + list((ROOT / "ui").iterdir()):
-            if file.is_file() and (file.parent.name == "ui" or file.suffix in (".go", ".mod", ".sum", ".md", ".py") or file.name in ("validation.json", ".gitignore")):
+            if file.is_file() and (file.parent.name == "ui" or file.suffix in (".go", ".mod", ".sum", ".md", ".py") or file.name in ("install_windows.ps1", "validation.json", ".gitignore")):
                 archive.write(file, "addon-bridge/" + str(file.relative_to(ROOT)))
     packages = sorted(list(DIST.glob("addonbridge-*.zip")) + list(DIST.glob("addonbridge-*.tar.gz")))
     (DIST / "SHA256SUMS.txt").write_text("".join(

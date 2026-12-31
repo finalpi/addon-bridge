@@ -39,18 +39,97 @@ button:hover {
   font-size: 12px;
 }
 .extension-edit {
+  margin: -4px 0 12px;
+  padding: 16px 22px;
+}
+.extension-edit-grid {
   display: grid;
   grid-template-columns: 1fr 1fr auto;
   gap: 14px;
   align-items: end;
-  margin: -4px 0 12px;
-  padding: 16px 22px;
 }
-.extension-edit .cancel-edit {
-  margin-left: 8px;
+.edit-buttons,
+.add-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
 }
 .inline-error {
   color: #a14f42 !important;
+}
+.extension-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.update-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #e1f4ea;
+  color: #156d55;
+}
+.candidate-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.candidate-label {
+  font-size: 12px;
+  color: #546b5c;
+  font-weight: 600;
+}
+.candidate-chip {
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 999px;
+  border: 1px solid #c7dad2;
+  background: #f6fbf8;
+  color: #1c5b48;
+}
+.candidate-chip:hover {
+  background: #dff2e9;
+  border-color: #19775f;
+}
+.candidate-chip.recommended {
+  border-color: #19775f;
+  background: #e6f6ee;
+  font-weight: 600;
+}
+.remove-confirm {
+  margin: -4px 0 12px;
+  padding: 16px 22px;
+  border-color: #e9c1b9;
+  background: #fff9f7;
+}
+.remove-confirm p {
+  margin: 0 0 12px;
+  color: #5e3832;
+  font-size: 13px;
+}
+.confirm-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+button.danger {
+  border-color: #d67666;
+  background: #b94a3a;
+  color: white;
+}
+button.danger:hover {
+  background: #9c3b2d;
+}
+button.copied {
+  border-color: #19775f;
+  color: #19775f;
+  background: #e8f5ef;
 }
 .extension-actions {
   flex-wrap: wrap;
@@ -248,7 +327,7 @@ p {
 }
 .extension-actions {
   display: flex;
-  gap: 20px;
+  gap: 14px;
   align-items: center;
 }
 .delete {
@@ -383,6 +462,10 @@ footer {
   text-align: center;
 }
 #error {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
   border: 1px solid #e9c1b9;
   color: #a14f42;
   background: #fff0eb;
@@ -391,6 +474,20 @@ footer {
   margin-bottom: 20px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+#error-text {
+  flex: 1;
+}
+.error-close {
+  border: 0;
+  background: transparent;
+  color: #a14f42;
+  padding: 0 4px;
+  font-size: 18px;
+  line-height: 1;
+}
+.error-close:hover {
+  background: rgba(161, 79, 66, 0.1);
 }
 [hidden] {
   display: none !important;
@@ -415,7 +512,7 @@ footer {
     width: 100%;
     justify-content: space-between;
   }
-  .extension-edit {
+  .extension-edit-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -485,5 +582,23 @@ footer {
 .install-controls {
   display: flex;
   gap: 10px;
+  flex-wrap: wrap;
   margin-top: 12px;
+}
+.file-button {
+  display: inline-block;
+  margin-top: 14px;
+  padding: 10px 16px;
+  border: 1px solid #d5dfdc;
+  border-radius: 9px;
+  background: white;
+  color: #29483e;
+  font-weight: 600;
+  cursor: pointer;
+}
+.file-button:hover {
+  background: #eaf3ef;
+}
+.file-button input {
+  display: none;
 }
