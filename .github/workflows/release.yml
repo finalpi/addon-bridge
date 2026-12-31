@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build-windows-and-archives:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,22 +27,93 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go vet ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build six platform archives
-        run: python build_release.py
+      - name: Ensure Inno Setup and Chinese language pack
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          $langDir = Join-Path (Split-Path $iscc) "Languages"
+          $zhFile = Join-Path $langDir "ChineseSimplified.isl"
+          if (-not (Test-Path $zhFile)) {
+            try {
+              Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl" -OutFile $zhFile
+              if (-not (Test-Path $zhFile) -or (Get-Item $zhFile).Length -lt 1000) {
+                Remove-Item $zhFile -Force -ErrorAction SilentlyContinue
+              }
+            } catch {
+              Remove-Item $zhFile -Force -ErrorAction SilentlyContinue
+              Write-Warning "Could not download ChineseSimplified.isl; continuing with English installer UI."
+            }
+          }
+      - name: Build archives and Windows installers
+        shell: pwsh
+        run: |
+          python build_release.py --version "${{ github.ref_name }}" --require-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-core
+          path: |
+            dist/addonbridge-*.zip
+            dist/addonbridge-*.tar.gz
+            dist/AddonBridge-Setup-windows-*.exe
+
+  build-macos-dmg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build macOS DMG installers
+        run: python3 build_release.py --version "${{ github.ref_name }}" --macos-dmg-only
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-dmg
+          path: dist/AddonBridge-darwin-*.dmg
+
+  publish:
+    needs: [build-windows-and-archives, build-macos-dmg]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-core
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-macos-dmg
+          path: dist
+      - name: Generate unified SHA256SUMS.txt
+        run: python3 build_release.py --checksums-only
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}"
-          $files = @(
-            "dist/addonbridge-windows-amd64.zip",
-            "dist/addonbridge-windows-arm64.zip",
-            "dist/addonbridge-linux-amd64.tar.gz",
-            "dist/addonbridge-linux-arm64.tar.gz",
-            "dist/addonbridge-darwin-amd64.tar.gz",
-            "dist/addonbridge-darwin-arm64.tar.gz",
-            "dist/addonbridge-source.zip",
-            "dist/SHA256SUMS.txt"
-          )
-          gh release create $version @files --title "AddonBridge $version" --generate-notes
+          version="${{ github.ref_name }}"
+          gh release create "$version" \
+            dist/AddonBridge-Setup-windows-amd64.exe \
+            dist/AddonBridge-Setup-windows-arm64.exe \
+            dist/AddonBridge-darwin-amd64.dmg \
+            dist/AddonBridge-darwin-arm64.dmg \
+            dist/addonbridge-windows-amd64.zip \
+            dist/addonbridge-windows-arm64.zip \
+            dist/addonbridge-darwin-amd64.tar.gz \
+            dist/addonbridge-darwin-arm64.tar.gz \
+            dist/addonbridge-linux-amd64.tar.gz \
+            dist/addonbridge-linux-arm64.tar.gz \
+            dist/addonbridge-source.zip \
+            dist/SHA256SUMS.txt \
+            --title "AddonBridge $version" \
+            --generate-notes

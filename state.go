@@ -60,6 +60,7 @@ type Installed struct {
 type State struct {
 	Existing       map[string]ExistingInstall            `json:"existing,omitempty"`
 	Releases       map[string]ReleaseStatus              `json:"releases,omitempty"`
+	SelfUpdate     *SelfUpdate                           `json:"self_update,omitempty"`
 	GistFileHashes map[string]string                     `json:"gist_file_hashes,omitempty"`
 	UploadedHash   string                                `json:"uploaded_hash,omitempty"`
 	Schema         int                                   `json:"schema"`

@@ -66,7 +66,7 @@ func doRequestWithToken(method, address string, body any, auth bool, token strin
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	req.Header.Set("User-Agent", "AddonBridge/0.5")
+	req.Header.Set("User-Agent", "AddonBridge/"+strings.TrimPrefix(appVersion, "v"))
 	req.Header.Set("Accept", "application/vnd.github+json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

@@ -9,6 +9,11 @@ const english = {
   检查更新: "Check updates",
   更新此扩展: "Update",
   可更新: "Update available",
+  检查软件更新: "Check app updates",
+  下载安装版: "Download installer",
+  下载新版: "Download update",
+  查看说明: "Release notes",
+  "正在检查…": "Checking…",
   已安装: "Installed",
   最新: "Latest",
   未安装: "Not installed",
@@ -135,7 +140,7 @@ function translatePage() {
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const node = walker.currentNode;
-    if (node.parentElement.closest("#extension-list, #browser-list, #error, #add-asset-preview"))
+    if (node.parentElement.closest("#extension-list, #browser-list, #error, #add-asset-preview, #self-update, #app-version, #self-update-status"))
       continue;
     if (!originalText.has(node)) originalText.set(node, node.textContent);
     const original = originalText.get(node);

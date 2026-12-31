@@ -14,8 +14,8 @@
 
 ### 开始使用
 
-1. 下载对应操作系统和架构的压缩包。
-2. Windows 打开 `AddonBridge.exe`，macOS 打开 `AddonBridge.app`，Linux 执行 `./addonbridge`。
+1. 下载对应平台和架构的安装包（Windows 推荐 `AddonBridge-Setup-windows-*.exe`，macOS 推荐 `AddonBridge-darwin-*.dmg`）或绿色压缩包。
+2. 直接运行安装程序（覆盖升级会自动退出旧托盘并保留配置与扩展），或解压绿色版后打开 `AddonBridge.exe` / `AddonBridge.app` / `./addonbridge`。
 3. 在“浏览器”中添加浏览器，选择日常使用的现有用户资料。
 4. 在“扩展管理”中填写 `OWNER/REPOSITORY` 格式的仓库地址，以及安装包文件名或匹配规则。规则需要准确匹配一个已编译的扩展 ZIP。
 5. 点击“立即同步”准备安装包。在扩展卡片中复制目录，再点“打开扩展管理页”。开启开发者模式后，选择“加载已解压的扩展程序”并选中该目录。如果浏览器已从同一目录安装过扩展，点扩展卡片上的“重新加载”即可。

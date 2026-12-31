@@ -16,8 +16,8 @@ A lightweight desktop manager for browser extensions, with automatic package dow
 
 ### Getting started
 
-1. Download the archive for your operating system and architecture.
-2. Open `AddonBridge.exe` on Windows, `AddonBridge.app` on macOS, or `./addonbridge` on Linux.
+1. Download the installer (`AddonBridge-Setup-windows-*.exe` on Windows, `AddonBridge-darwin-*.dmg` on macOS) or the portable archive for your operating system and architecture.
+2. Run the installer (upgrades automatically stop the running tray app and keep your data), or open `AddonBridge.exe` / `AddonBridge.app` / `./addonbridge` directly from a portable archive.
 3. In **Browsers**, add a browser and select the existing profile you normally use.
 4. In **Extensions**, enter a repository in `OWNER/REPOSITORY` format and an asset filename or glob pattern. The pattern must match exactly one compiled extension ZIP.
 5. Select **Sync now** to prepare the package. In the extension card, copy the directory and select **Open extensions page**. Enable developer mode and choose **Load unpacked** with that directory. For an existing installation from the same directory, select **Reload** on its browser extension card.

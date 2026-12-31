@@ -455,3 +455,92 @@ func TestExtractZipValidArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSelfUpdateVersionAndAssetSelection(t *testing.T) {
+	if !isNewerVersion("v0.5.0", "v0.5.1") {
+		t.Fatal("expected v0.5.1 > v0.5.0")
+	}
+	if !isNewerVersion("v0.5.9", "v0.5.10") {
+		t.Fatal("expected v0.5.10 > v0.5.9")
+	}
+	if isNewerVersion("v0.5.1", "v0.5.1") || isNewerVersion("v0.6.0", "v0.5.9") {
+		t.Fatal("incorrect newer version comparison")
+	}
+	if isNewerVersion("dev", "v0.5.1") {
+		t.Fatal("dev build should not report available update")
+	}
+
+	assets := []ReleaseAsset{
+		{Name: "addonbridge-windows-amd64.zip", URL: "https://github.com/finalpi/addon-bridge/releases/download/v0.5.1/addonbridge-windows-amd64.zip"},
+		{Name: "AddonBridge-Setup-windows-amd64.exe", URL: "https://github.com/finalpi/addon-bridge/releases/download/v0.5.1/AddonBridge-Setup-windows-amd64.exe"},
+		{Name: "addonbridge-darwin-arm64.tar.gz", URL: "https://github.com/finalpi/addon-bridge/releases/download/v0.5.1/addonbridge-darwin-arm64.tar.gz"},
+		{Name: "AddonBridge-darwin-arm64.dmg", URL: "https://github.com/finalpi/addon-bridge/releases/download/v0.5.1/AddonBridge-darwin-arm64.dmg"},
+	}
+	if name, _ := selectSelfUpdateAsset(assets, "windows", "amd64"); name != "AddonBridge-Setup-windows-amd64.exe" {
+		t.Fatalf("expected Windows installer, got %q", name)
+	}
+	if name, _ := selectSelfUpdateAsset(assets, "darwin", "arm64"); name != "AddonBridge-darwin-arm64.dmg" {
+		t.Fatalf("expected macOS DMG, got %q", name)
+	}
+	if !allowedSelfUpdateURL("https://github.com/finalpi/addon-bridge/releases/tag/v0.5.1") {
+		t.Fatal("expected release URL to be allowed")
+	}
+	if allowedSelfUpdateURL("https://evil.example/finalpi/addon-bridge/releases") || allowedSelfUpdateURL("http://github.com/finalpi/addon-bridge/releases") {
+		t.Fatal("unsafe URL must be rejected")
+	}
+}
+
+func TestSelfUpdateAPICheck(t *testing.T) {
+	oldAPI := githubAPI
+	oldVer := appVersion
+	defer func() {
+		githubAPI = oldAPI
+		appVersion = oldVer
+	}()
+	appVersion = "v0.5.0"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"self-etag"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"self-etag"`)
+		json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.5.1",
+			"assets": []map[string]string{
+				{"name": "AddonBridge-Setup-windows-amd64.exe", "browser_download_url": "https://github.com/finalpi/addon-bridge/releases/download/v0.5.1/AddonBridge-Setup-windows-amd64.exe"},
+				{"name": "AddonBridge-darwin-arm64.dmg", "browser_download_url": "https://github.com/finalpi/addon-bridge/releases/download/v0.5.1/AddonBridge-darwin-arm64.dmg"},
+			},
+		})
+	}))
+	defer server.Close()
+	githubAPI = server.URL
+
+	a := testApp(t)
+	a.saveConfig()
+	a.save()
+	d := &desktopState{root: a.Root, token: "panel-tok", address: "127.0.0.1:43213", jobs: make(chan []string, 1)}
+
+	req := httptest.NewRequest("POST", "http://127.0.0.1:43213/api/action", strings.NewReader(`{"action":"check-self-update"}`))
+	req.Header.Set("Authorization", "Bearer panel-tok")
+	w := httptest.NewRecorder()
+	d.serve(w, req)
+	if w.Code != 200 {
+		t.Fatalf("check-self-update got %d: %s", w.Code, w.Body.String())
+	}
+	var info SelfUpdate
+	if err := json.Unmarshal(w.Body.Bytes(), &info); err != nil {
+		t.Fatal(err)
+	}
+	if !info.Available || info.LatestVersion != "v0.5.1" || info.CurrentVersion != "v0.5.0" {
+		t.Fatalf("unexpected self-update result: %+v", info)
+	}
+
+	// Reject arbitrary URLs on open-url.
+	bad := httptest.NewRequest("POST", "http://127.0.0.1:43213/api/action", strings.NewReader(`{"action":"open-url","value":"https://example.com"}`))
+	bad.Header.Set("Authorization", "Bearer panel-tok")
+	bw := httptest.NewRecorder()
+	d.serve(bw, bad)
+	if bw.Code != 400 {
+		t.Fatalf("expected 400 for disallowed open-url, got %d", bw.Code)
+	}
+}

@@ -135,6 +135,24 @@ func (d *desktopState) worker() {
 		}
 	}
 }
+func (d *desktopState) checkSelfUpdateAsync(force bool) {
+	lock := flock.New(filepath.Join(d.root, "process.lock"))
+	locked, err := lock.TryLock()
+	if err != nil || !locked {
+		return
+	}
+	defer lock.Unlock()
+	a, err := openApp(d.root)
+	if err != nil {
+		return
+	}
+	d.mu.Lock()
+	a.Token = d.credentials.Token
+	a.Password = d.credentials.Password
+	d.mu.Unlock()
+	_, _ = a.checkSelfUpdate(force)
+	_ = a.save()
+}
 func (d *desktopState) scheduler() {
 	timer := time.NewTicker(time.Minute)
 	defer timer.Stop()
@@ -147,6 +165,9 @@ func (d *desktopState) scheduler() {
 			a, err := openApp(d.root)
 			if err != nil || paused {
 				continue
+			}
+			if a.State.SelfUpdate == nil || time.Since(a.State.SelfUpdate.CheckedAt) >= 12*time.Hour {
+				go d.checkSelfUpdateAsync(false)
 			}
 			minutes := 60
 			if r, ok := a.State.Records["interval"]; ok {
@@ -258,7 +279,15 @@ func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		startOnLogin := d.startOnLogin
 		d.mu.Unlock()
+		selfUpdate := SelfUpdate{CurrentVersion: appVersion}
+		if a.State.SelfUpdate != nil {
+			selfUpdate = *a.State.SelfUpdate
+			selfUpdate.CurrentVersion = appVersion
+			selfUpdate.Available = isNewerVersion(appVersion, selfUpdate.LatestVersion)
+		}
 		json.NewEncoder(w).Encode(map[string]any{
+			"version":            appVersion,
+			"selfUpdate":         selfUpdate,
 			"language":           language,
 			"languagePreference": languagePreference,
 			"busy":               busy,
@@ -351,6 +380,39 @@ func (d *desktopState) serve(w http.ResponseWriter, r *http.Request) {
 			"assets":      zipNames,
 			"recommended": recommended,
 		})
+		return
+	case "check-self-update":
+		a, err := openApp(d.root)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		d.mu.Lock()
+		a.Token = d.credentials.Token
+		a.Password = d.credentials.Password
+		d.mu.Unlock()
+		info, checkErr := a.checkSelfUpdate(true)
+		lock := flock.New(filepath.Join(d.root, "process.lock"))
+		if locked, lockErr := lock.TryLock(); lockErr == nil && locked {
+			if latest, openErr := openApp(d.root); openErr == nil {
+				latest.State.SelfUpdate = &info
+				_ = latest.save()
+			}
+			lock.Unlock()
+		}
+		if checkErr != nil {
+			http.Error(w, checkErr.Error(), 502)
+			return
+		}
+		json.NewEncoder(w).Encode(info)
+		return
+	case "open-url":
+		if !allowedSelfUpdateURL(input.Value) {
+			http.Error(w, "Invalid URL", 400)
+			return
+		}
+		openPanel(d.root, input.Value)
+		json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 		return
 	case "sync":
 		args = []string{"sync"}
@@ -645,6 +707,10 @@ func desktop(root string, background bool) error {
 	readJSON(filepath.Join(root, "desktop-settings.json"), &prefs)
 	d.paused = prefs.Paused
 	d.startOnLogin = autostartEnabled()
+	if d.startOnLogin {
+		// Keep autostart command aligned if AddonBridge was moved or upgraded via installer.
+		_ = setAutostart(true)
+	}
 	listener, rebound, err := listenDesktopWithRecovery(root)
 	if err != nil {
 		return err
@@ -718,6 +784,10 @@ func desktop(root string, background bool) error {
 	}
 	if !d.paused {
 		d.enqueue([]string{"sync"})
+		go func() {
+			time.Sleep(15 * time.Second)
+			d.checkSelfUpdateAsync(false)
+		}()
 	}
 	return tray.Run()
 }

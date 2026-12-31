@@ -39,6 +39,14 @@
         <span id="error-text"></span>
         <button id="error-dismiss" type="button" class="error-close" aria-label="关闭">×</button>
       </div>
+      <div id="self-update" class="update-banner" hidden>
+        <span id="self-update-text"></span>
+        <div class="update-banner-actions">
+          <button id="self-update-download" type="button" class="small-action primary">下载安装版</button>
+          <button id="self-update-notes" type="button" class="small-action">查看说明</button>
+          <button id="self-update-dismiss" type="button" class="banner-close" aria-label="关闭">×</button>
+        </div>
+      </div>
       <section id="extensions" class="tab">
         <div class="section-title">
           <h2>GitHub 扩展</h2>
@@ -157,7 +165,11 @@
         </div>
       </section>
       <footer>
-        AddonBridge
+        <span class="footer-brand">
+          <span id="app-version">AddonBridge</span>
+          <button id="check-self-update" type="button" class="link-button">检查软件更新</button>
+          <span id="self-update-status"></span>
+        </span>
         <label
           >语言
           <select id="language">

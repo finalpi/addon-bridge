@@ -9,6 +9,7 @@ let state;
 let extensionsSignature = "";
 let browsersSignature = "";
 let dismissedError = "";
+let dismissedSelfUpdateVersion = "";
 const dirtyBrowsers = new Set();
 
 async function request(path, body) {
@@ -612,6 +613,10 @@ async function refresh() {
       ? t("恢复自动同步")
       : t("暂停自动同步");
     $("startup-toggle").checked = state.startOnLogin;
+    $("app-version").textContent = state.version
+      ? `AddonBridge ${state.version}`
+      : "AddonBridge";
+    renderSelfUpdateBanner();
     $("gist-state").textContent = state.gist ? t("已连接") : t("未连接");
     $("credential-state").textContent = state.credentials
       ? t("凭据已就绪。密码和 Token 不会回显。")
@@ -682,6 +687,62 @@ document.querySelectorAll("[data-tab]").forEach(
 );
 $("sync-now").onclick = () => act("sync");
 $("check-updates").onclick = () => act("check");
+function renderSelfUpdateBanner() {
+  const banner = $("self-update");
+  const info = state && state.selfUpdate;
+  if (!info || !info.available || info.latestVersion === dismissedSelfUpdateVersion) {
+    banner.hidden = true;
+    return;
+  }
+  $("self-update-text").textContent =
+    currentLanguage === "zh-CN"
+      ? `发现 AddonBridge 新版本 ${info.latestVersion}（当前 ${info.currentVersion}）`
+      : `AddonBridge ${info.latestVersion} is available (current: ${info.currentVersion})`;
+  const dlBtn = $("self-update-download");
+  if (info.downloadUrl) {
+    dlBtn.hidden = false;
+    const isInstaller = /\.(exe|dmg)$/i.test(info.downloadName || info.downloadUrl);
+    dlBtn.textContent = t(isInstaller ? "下载安装版" : "下载新版");
+    dlBtn.onclick = () => act("open-url", { value: info.downloadUrl });
+  } else {
+    dlBtn.hidden = true;
+  }
+  const notesBtn = $("self-update-notes");
+  notesBtn.textContent = t("查看说明");
+  notesBtn.onclick = () => act("open-url", { value: info.releaseUrl });
+  $("self-update-dismiss").onclick = () => {
+    dismissedSelfUpdateVersion = info.latestVersion;
+    banner.hidden = true;
+  };
+  banner.hidden = false;
+}
+$("check-self-update").onclick = async () => {
+  const btn = $("check-self-update");
+  const statusEl = $("self-update-status");
+  btn.disabled = true;
+  statusEl.textContent = t("正在检查…");
+  try {
+    const info = await request("/api/action", { action: "check-self-update" });
+    state.selfUpdate = info;
+    if (info.available) {
+      dismissedSelfUpdateVersion = "";
+      renderSelfUpdateBanner();
+      statusEl.textContent = "";
+    } else if (info.latestVersion) {
+      statusEl.textContent =
+        currentLanguage === "zh-CN"
+          ? `已是最新版本（${info.latestVersion}）`
+          : `Up to date (${info.latestVersion})`;
+    } else {
+      statusEl.textContent = "";
+    }
+  } catch (error) {
+    statusEl.textContent = "";
+    showError(error, true);
+  } finally {
+    btn.disabled = false;
+  }
+};
 $("pause").onclick = () => act("pause");
 $("startup-toggle").onchange = () =>
   act("startup", { value: $("startup-toggle").checked ? "on" : "off" });

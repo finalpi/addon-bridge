@@ -40,6 +40,10 @@ func run(args []string) error {
 		fmt.Print(help)
 		return nil
 	}
+	if args[0] == "version" || args[0] == "--version" || args[0] == "-v" {
+		fmt.Println("AddonBridge", appVersion)
+		return nil
+	}
 	return runCommand(root, credentials{Token: osToken(), Password: password()}, args)
 }
 
@@ -681,6 +685,7 @@ const help = `AddonBridge — GitHub extension manager
   sync [OWNER/REPO]            Sync settings, packages and connected browsers
   update [OWNER/REPO]          Same as sync
   check [OWNER/REPO]           Check latest release version without installing
+  version                      Show AddonBridge version
   run [BROWSER]                Optionally open browser, then sync until Ctrl+C
   status                       Show configuration and browser connectivity
 

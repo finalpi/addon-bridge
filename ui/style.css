@@ -489,6 +489,56 @@ footer {
 .error-close:hover {
   background: rgba(161, 79, 66, 0.1);
 }
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  border: 1px solid #b6decb;
+  background: #eaf7f0;
+  color: #165944;
+  padding: 12px 16px;
+  border-radius: 9px;
+  margin-bottom: 20px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.banner-close {
+  border: 0;
+  background: transparent;
+  color: #165944;
+  padding: 0 4px;
+  font-size: 18px;
+  line-height: 1;
+}
+.banner-close:hover {
+  background: rgba(22, 89, 68, 0.1);
+}
+.footer-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.link-button {
+  border: 0;
+  background: transparent;
+  color: #19775f;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: underline;
+}
+.link-button:hover {
+  background: transparent;
+  color: #115745;
+}
 [hidden] {
   display: none !important;
 }
