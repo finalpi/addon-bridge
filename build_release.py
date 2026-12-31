@@ -125,9 +125,9 @@ def build_macos_dmgs(raw_version: str, tag_version: str) -> None:
     ldflags = f"-s -w -X main.appVersion={tag_version}"
     for arch in ("amd64", "arm64"):
         with tempfile.TemporaryDirectory() as tmp:
-            stage = pathlib.Path(tmp) / f"AddonBridge-{arch}"
+            stage = pathlib.Path(tmp) / f"dmg-stage-{arch}"
             stage.mkdir(parents=True)
-            bin_path = pathlib.Path(tmp) / f"addonbridge-{arch}"
+            bin_path = pathlib.Path(tmp) / f"bin-addonbridge-{arch}"
             env = dict(os.environ, GOOS="darwin", GOARCH=arch, CGO_ENABLED="0")
             subprocess.run(
                 ["go", "build", "-trimpath", f"-ldflags={ldflags}", "-o", str(bin_path), "."],
